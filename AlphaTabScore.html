@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AlphaTab — AlphaTex + Player + Cursor</title>
+  <script src="https://cdn.jsdelivr.net/npm/@coderline/alphatab@latest/dist/alphaTab.js"></script>
+  <style>
+    body { margin: 0; font-family: system-ui, Arial; }
+    #sheet { width: 100vw; height: 80vh; }
+    .controls { display:flex; gap:8px; align-items:center; padding:10px; border-top:1px solid #ddd; }
+    .controls button { padding:6px 10px; }
+    .spacer { flex:1; }
+
+    /* AlphaTab playback cursors */
+    .at-cursor-bar {
+      /* Color of the bar background when a bar is played */
+      background: rgba(0, 213, 255, 0.061);
+    }
+    .at-selection div {
+      /* Color of the selection background */
+      background: rgba(64, 64, 255, 0.1);
+    }
+    .at-cursor-beat {
+      /* The vertical beat cursor line */
+      background: rgba(0, 0, 0, 0.1);
+      width: 3px;
+    }
+    /* Highlight should match the current note color (set via CSS variable) */
+    .at-highlight * {
+      fill: var(--hl-color, currentColor);
+      stroke: var(--hl-color, currentColor);
+    }
+    
+  </style>
+</head>
+<body>
+  <div id="sheet"></div>
+
+  <div class="controls">
+    <button id="play" disabled>Play</button>
+    <button id="stop" disabled>Stop</button>
+    <span id="status">Loading soundfont… 0%</span>
+    <span class="spacer"></span>
+    <label>Tempo:
+      <input id="tempo" type="range" min="40" max="220" value="110">
+      <span id="tempoVal">110</span> BPM
+    </label>
+    <label>Note Opacity:
+      <input id="opacity" type="range" min="0" max="1" step="0.05" value="0.75">
+      <span id="opacityVal">0.75</span>
+    </label>
+    <span id="pos">00:00 / 00:00</span>
+  </div>
+
+  <script>
+    const container = document.getElementById('sheet');
+
+    // Create AlphaTab with player + cursor + auto-scroll
+    const api = new alphaTab.AlphaTabApi(container, {
+      core: { tex: true },
+      player: {
+        enablePlayer: true,
+        enableCursor: true,
+        // soundFont: "https://files.catbox.moe/z4p89y.sf2", // (commented per your request)
+        soundFont: "https://cdn.jsdelivr.net/npm/@coderline/alphatab@latest/dist/soundfont/sonivox.sf2",
+        scrollElement: container
+      }
+    });
+
+    // Surface AlphaTab errors in the status bar and console
+    api.error.on(err => {
+      console.error('[AlphaTab error]', err);
+      try { status.textContent = 'AlphaTab error: ' + (err?.message || err); } catch(_) {}
+    });
+
+    // Minimal valid AlphaTex template with inline tempo variable
+    let currentBpm = 110; // initial BPM
+    const TEX_TEMPLATE = (bpm) => `\\tempo ${bpm} . :4 C4 D4 E4 F4 | G4 A4 B4 C5`;
+
+    function renderScoreWithBpm(bpm) {
+      currentBpm = bpm;
+      api.tex(TEX_TEMPLATE(currentBpm));
+    }
+
+    // --- UI refs
+    const btnPlay = document.getElementById('play');
+    const btnStop = document.getElementById('stop');
+    const status = document.getElementById('status');
+    const tempoSlider = document.getElementById('tempo');
+    const tempoVal = document.getElementById('tempoVal');
+    const pos = document.getElementById('pos');
+    const opacitySlider = document.getElementById('opacity');
+    const opacityVal = document.getElementById('opacityVal');
+
+    // Boomwhacker color palette for pitch classes (C, C#, D, ..., B)
+    const boomwhackerPalette = [
+      '#FF0000', // C
+      '#FF6600', // C#
+      '#FF9900', // D
+      '#FFCC00', // D#
+      '#FFFF00', // E
+      '#00FF00', // F
+      '#00CCFF', // F#
+      '#0066FF', // G
+      '#6600FF', // G#
+      '#9900CC', // A
+      '#CC0099', // A#
+      '#FF3399'  // B
+    ];
+
+    // Expose dim factor for non-highlighted notes: 0.0 = black, 1.0 = full color
+    let normalNoteDimFactor = 0.75;
+
+    // --- Color helpers (dim to simulate 0.75 opacity without alpha support)
+    function hexToRgb(hex) {
+      const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+      return m ? { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16) } : { r: 0, g: 0, b: 0 };
+    }
+    function rgbToHex(r, g, b) {
+      return '#' + [r, g, b].map(v => Math.max(0, Math.min(255, v))
+        .toString(16).padStart(2, '0')).join('');
+    }
+    function dimHex(hex, factor = normalNoteDimFactor) { // multiply toward black
+      const { r, g, b } = hexToRgb(hex);
+      return rgbToHex(Math.round(r * factor), Math.round(g * factor), Math.round(b * factor));
+    }
+
+    // --- Pitch-class coloring using Boomwhacker palette
+    const NS = alphaTab.model.NoteSubElement;
+    const BS = alphaTab.model.BeatSubElement;
+    function colorScoreByPitch(score) {
+      try {
+        if (!score) return;
+        for (const track of score.tracks) {
+          for (const staff of track.staves) {
+            for (const bar of staff.bars) {
+              for (const voice of bar.voices) {
+                for (const beat of voice.beats) {
+                  // --- Decide one color for this beat (highest note by default)
+                  let beatTop = null;
+                  for (const n of beat.notes) {
+                    if (typeof n.realValue === 'number' && (beatTop === null || n.realValue > beatTop.realValue)) {
+                      beatTop = n;
+                    }
+                  }
+                  const beatHex = beatTop ? boomwhackerPalette[((beatTop.realValue % 12) + 12) % 12] : '#000000';
+                  const beatDimmed = dimHex(beatHex, normalNoteDimFactor);
+                  const beatCol = alphaTab.model.Color.fromJson(beatDimmed);
+
+                  // --- Color beat-level glyphs (stems/flags/beams/tuplets)
+                  beat.style = new alphaTab.model.BeatStyle();
+                  const beatKeys = [
+                    BS.StandardNotationStem,
+                    BS.StandardNotationFlags,
+                    BS.StandardNotationBeams,
+                    BS.StandardNotationTuplet
+                  ];
+                  for (const k of beatKeys) if (k !== undefined) beat.style.colors.set(k, beatCol);
+
+                  // --- Color each notehead (and related note-level glyphs)
+                  for (const note of beat.notes) {
+                    const midi = note.realValue;
+                    if (typeof midi !== 'number') continue;
+                    const pc = ((midi % 12) + 12) % 12;
+                    const hex = boomwhackerPalette[pc] || '#000000';
+                    const dimmedHex = dimHex(hex, normalNoteDimFactor);
+                    const col = alphaTab.model.Color.fromJson(dimmedHex);
+
+                    note.style = new alphaTab.model.NoteStyle();
+                    // Primary: notehead
+                    note.style.colors.set(NS.StandardNotationNoteHead, col);
+                    // Helpful related glyphs (accidentals, tab numbers, slash heads)
+                    if (NS.StandardNotationAccidentals !== undefined) note.style.colors.set(NS.StandardNotationAccidentals, col);
+                    if (NS.GuitarTabFretNumber !== undefined) note.style.colors.set(NS.GuitarTabFretNumber, col);
+                    if (NS.SlashNoteHead !== undefined) note.style.colors.set(NS.SlashNoteHead, col);
+                    if (NS.StandardNotationEffects !== undefined) note.style.colors.set(NS.StandardNotationEffects, col);
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch(e) { console.warn('colorScoreByPitch failed:', e); }
+    }
+
+    // Map MIDI note -> Boomwhacker hex
+    function pcColor(midi) {
+      if (typeof midi !== 'number') return '#000000';
+      const pc = ((midi % 12) + 12) % 12;
+      return boomwhackerPalette[pc] || '#000000';
+    }
+
+    // Decide a single color for a beat (use highest note's pitch class)
+    function colorForBeat(beat) {
+      if (!beat || !beat.notes || beat.notes.length === 0) return '#000000';
+      let top = beat.notes[0];
+      for (const n of beat.notes) if (typeof n.realValue === 'number' && n.realValue > (top.realValue ?? -1)) top = n;
+      return pcColor(top.realValue);
+    }
+
+    // Apply the color to a CSS variable used by .at-highlight
+    function setHighlightColor(hex) {
+      document.documentElement.style.setProperty('--hl-color', hex);
+    }
+
+    // Pick a color from a set of played MIDI events (prefer highest NoteOn)
+    function colorForMidiEvents(events) {
+      if (!events || !events.length) return '#000000';
+      let best = null;
+      for (const ev of events) {
+        const type = ev.type || ev.eventType || ev.kind; // be defensive across builds
+        const isNoteOn = type === alphaTab.midi.MidiEventType?.NoteOn || ev.isNoteOn;
+        if (!isNoteOn) continue;
+        const n = ev.note ?? ev.noteNumber ?? ev.key ?? ev.data1;
+        if (typeof n !== 'number') continue;
+        if (best == null || n > best) best = n;
+      }
+      return best == null ? '#000000' : pcColor(best);
+    }
+
+    // Prefer MIDI-driven highlight when available; fallback to playedBeatChanged
+    (function setupHighlightDriver(){
+      try {
+        if (api.midiEventsPlayed && 'midiEventsPlayedFilter' in api && alphaTab?.midi?.MidiEventType) {
+          // Listen only for NoteOn to drive color
+          api.midiEventsPlayedFilter = [alphaTab.midi.MidiEventType.NoteOn];
+          api.midiEventsPlayed.on(e => {
+            const hex = colorForMidiEvents(e.events);
+            setHighlightColor(hex);
+          });
+          return; // MIDI highlight installed
+        }
+      } catch(_) {}
+      // Fallback: beat-based highlight
+      api.playedBeatChanged.on(e => {
+        if (!e || !e.beat) return;
+        setHighlightColor(colorForBeat(e.beat));
+      });
+    })();
+
+    // Debounce utility to limit re-render rate
+    function debounce(fn, delay) {
+      let t;
+      return (...args) => {
+        clearTimeout(t);
+        t = setTimeout(() => fn(...args), delay);
+      };
+    }
+
+    // Debounced re-render to avoid thrashing while sliding tempo
+    const debouncedRender = debounce((bpm) => {
+      renderScoreWithBpm(bpm);
+    }, 150);
+
+    // --- SoundFont load progress
+    api.soundFontLoad.on(e => {
+      const pct = Math.floor((e.loaded / e.total) * 100);
+      status.textContent = `Loading soundfont… ${pct}%`;
+    });
+    api.playerReady.on(() => {
+      status.textContent = 'Ready';
+      btnStop.disabled = false;
+      btnPlay.disabled = false;
+    });
+
+    // --- Play/Pause + Stop
+    btnPlay.onclick = () => api.playPause();
+    btnStop.onclick = () => api.stop();
+
+    // Reflect state in the button label
+    api.playerStateChanged.on(e => {
+      const playing = e.state === alphaTab.synth.PlayerState.Playing;
+      btnPlay.textContent = playing ? 'Pause' : 'Play';
+    });
+
+    // --- Time display (mm:ss / mm:ss)
+    function fmt(ms) {
+      const s = Math.floor(ms / 1000);
+      const m = Math.floor(s / 60);
+      const r = s - m * 60;
+      return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    }
+    api.playerPositionChanged.on(e => {
+      pos.textContent = `${fmt(e.currentTime)} / ${fmt(e.endTime)}`;
+    });
+
+    // --- Tempo control (maps to playbackSpeed relative to initial tempo)
+    let baseBpm = 110; // from \tempo 110 in TEX
+    tempoVal.textContent = tempoSlider.value;
+
+    tempoSlider.addEventListener('input', () => {
+      const bpm = parseInt(tempoSlider.value, 10) || currentBpm;
+      tempoVal.textContent = bpm;
+      // Keep audio playback speed at 1; the score's embedded tempo now changes.
+      api.playbackSpeed = 1.0;
+      debouncedRender(bpm);
+    });
+
+    opacitySlider.addEventListener('input', () => {
+      normalNoteDimFactor = parseFloat(opacitySlider.value) || 0.75;
+      opacityVal.textContent = normalNoteDimFactor.toFixed(2);
+      if (api.score) {
+        colorScoreByPitch(api.score);
+        api.render();
+      }
+    });
+
+    // Update base BPM when a new score is loaded
+    api.scoreLoaded.on(score => {
+      // Apply Boomwhacker colors to the live score instance
+      colorScoreByPitch(api.score);
+      // Initialize highlight color for the first visible beat
+      const firstTrack = score.tracks?.[0];
+      const firstBeat = firstTrack?.staves?.[0]?.bars?.[0]?.voices?.[0]?.beats?.[0];
+      if (firstBeat) setHighlightColor(colorForBeat(firstBeat));
+      // Re-render so per-note colors apply
+      api.render();
+      const initial = currentBpm;
+      baseBpm = initial;
+      if (!tempoSlider.dataset.touched) {
+        tempoSlider.value = initial;
+        tempoVal.textContent = initial;
+      }
+    });
+    tempoSlider.addEventListener('change', () => tempoSlider.dataset.touched = '1');
+
+    // Do the first render only after all handlers are wired, so scoreLoaded applies colors
+    renderScoreWithBpm(currentBpm);
+  </script>
+</body>
+</html>
