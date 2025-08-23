@@ -1,0 +1,4 @@
+Can you change it up a little so that my method isn't as destructive.
+ lets render the first measure twice. The first one will be used just for the clef. The second will be just the notes. 
+I'll need sliders that will adjust both of the 2 first measure vertical position. 
+Then individual sliders to adjust mask. The clef measure will need a mask to trim from the right. The notation first measure will need a slider to adjust the mask to trim from the left. 
